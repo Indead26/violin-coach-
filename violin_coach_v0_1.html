@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#17212b">
+<title>Violin Coach · 小提琴音准助手</title>
+<style>
+:root{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#17212b;background:#f3f5f7}
+*{box-sizing:border-box}body{margin:0;padding:18px;max-width:760px;margin:auto}
+header{display:flex;justify-content:space-between;align-items:center;margin:8px 0 18px}
+h1{font-size:22px;margin:0} .sub{color:#64748b;font-size:13px;margin-top:4px}
+.card{background:white;border-radius:18px;padding:18px;margin:12px 0;box-shadow:0 3px 14px #17212b0d}
+.center{text-align:center}.muted{color:#64748b}.note{font-size:56px;font-weight:750;line-height:1.2;margin:8px}
+.cents{font-size:25px;font-weight:700}.status{font-size:14px;margin-top:5px}
+button{border:0;border-radius:12px;padding:13px 17px;font-size:16px;font-weight:650;cursor:pointer}
+.primary{background:#176b50;color:white}.secondary{background:#e8edf1;color:#17212b}
+button:disabled{opacity:.45;cursor:not-allowed}.controls{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+.meter{height:14px;background:#e8edf1;border-radius:99px;position:relative;margin:22px 4px 8px;overflow:visible}
+.meter .mid{position:absolute;left:50%;top:-5px;height:24px;border-left:2px solid #16a36a}
+.meter .needle{position:absolute;left:50%;top:-3px;width:5px;height:20px;border-radius:5px;background:#176b50;transform:translateX(-50%)}
+.labels{display:flex;justify-content:space-between;font-size:12px;color:#64748b}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.stat{background:#f5f7f8;border-radius:12px;padding:12px;text-align:center}
+.stat strong{display:block;font-size:22px}.stat small{color:#64748b}
+canvas{width:100%;height:140px;display:block;background:#fafbfc;border-radius:12px}
+.notice{font-size:13px;line-height:1.55;color:#64748b}
+#log{font-size:13px;line-height:1.7;max-height:160px;overflow:auto}
+</style>
+</head>
+<body>
+<header><div><h1>🎻 Violin Coach</h1><div class="sub">小提琴实时音准检测 · 原型 0.1</div></div><span class="muted">本地分析</span></header>
+<section class="card center">
+ <div class="muted">当前识别音符</div>
+ <div id="note" class="note">—</div>
+ <div id="cents" class="cents">等待开始</div>
+ <div id="status" class="status muted">请先连接麦克风</div>
+ <div class="meter"><div class="mid"></div><div id="needle" class="needle"></div></div>
+ <div class="labels"><span>偏低</span><span>标准音</span><span>偏高</span></div>
+ <div class="stats" style="margin-top:18px">
+  <div class="stat"><strong id="freq">—</strong><small>检测频率（Hz）</small></div>
+  <div class="stat"><strong id="target">—</strong><small>最近音符标准频率（Hz）</small></div>
+ </div>
+ <div class="controls" style="margin-top:18px">
+  <button id="start" class="primary">开始检测</button>
+  <button id="stop" class="secondary" disabled>结束本次</button>
+ </div>
+</section>
+<section class="card">
+ <strong>实时音高轨迹</strong><p class="notice">中间虚线代表当前音符的标准音高；轨迹上下表示偏高或偏低。切换音符时，轨迹会重新以当前音符为基准。</p>
+ <canvas id="chart" width="700" height="140"></canvas>
+</section>
+<section class="card">
+ <strong>本次练习记录</strong>
+ <p class="notice">这里只记录检测到的音符及音分偏差，不会录音或上传声音。</p>
+ <div class="stats">
+  <div class="stat"><strong id="samples">0</strong><small>有效检测次数</small></div>
+  <div class="stat"><strong id="average">—</strong><small>平均绝对偏差（音分）</small></div>
+ </div>
+ <div id="log" class="muted" style="margin-top:12px">尚无记录</div>
+</section>
+<p class="notice">使用提示：尽量让手机靠近琴，但不要贴着琴箱；先拉空弦或持续长音测试。当前版本用于辅助观察，不等同于老师对音准的最终判断。揉弦、强泛音、环境噪声和双音可能影响识别。</p>
+<script>
+const $=id=>document.getElementById(id);
+let audioCtx=null,stream=null,raf=null,analyser=null,buf=null,running=false;
+let points=[],deviations=[],lastNote="",lastLogAt=0;
+const A4=440;
+function freqToMidi(f){return 69+12*Math.log2(f/A4)}
+function midiName(m){const names=["C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B"];let n=Math.round(m);return names[(n%12+12)%12]+(Math.floor(n/12)-1)}
+function midiFreq(m){return A4*Math.pow(2,(m-69)/12)}
+// YIN difference-function pitch estimator, returning a fundamental frequency in Hz.
+function yin(data,sampleRate){
+ const n=data.length, tauMax=Math.floor(sampleRate/65),tauMin=Math.floor(sampleRate/1100);
+ if(tauMax>=n/2)return null;
+ const diff=new Float32Array(tauMax+1);
+ for(let tau=1;tau<=tauMax;tau++){let sum=0;for(let i=0;i<n-tau;i++){let d=data[i]-data[i+tau];sum+=d*d}diff[tau]=sum}
+ let runningSum=0,cmnd=new Float32Array(tauMax+1);cmnd[0]=1;
+ for(let tau=1;tau<=tauMax;tau++){runningSum+=diff[tau];cmnd[tau]=diff[tau]*tau/(runningSum||1)}
+ let tau=-1;
+ for(let t=tauMin;t<=tauMax;t++){if(cmnd[t]<0.15){while(t+1<=tauMax&&cmnd[t+1]<cmnd[t])t++;tau=t;break}}
+ if(tau<0){let best=1;for(let t=tauMin;t<=tauMax;t++)if(cmnd[t]<best){best=cmnd[t];tau=t}if(best>0.32)return null}
+ const x0=tau>1?cmnd[tau-1]:cmnd[tau],x1=cmnd[tau],x2=tau<tauMax?cmnd[tau+1]:cmnd[tau];
+ const denom=2*(2*x1-x2-x0);const better=denom? tau+(x2-x0)/denom/2:tau;
+ const f=sampleRate/better;
+ return f>=65&&f<=1100?f:null;
+}
+function draw(){
+ const c=$("chart"),ctx=c.getContext("2d"),w=c.width,h=c.height;
+ ctx.clearRect(0,0,w,h);ctx.strokeStyle="#d8e0e5";ctx.setLineDash([5,5]);ctx.beginPath();ctx.moveTo(0,h/2);ctx.lineTo(w,h/2);ctx.stroke();ctx.setLineDash([]);
+ if(points.length<2)return;
+ ctx.strokeStyle="#176b50";ctx.lineWidth=3;ctx.beginPath();
+ points.forEach((v,i)=>{let x=i/(Math.max(1,points.length-1))*w,y=h/2-v/50*(h*.42);y=Math.max(5,Math.min(h-5,y));i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke();
+}
+function update(f){
+ const m=freqToMidi(f),nearest=Math.round(m),standard=midiFreq(nearest),cents=(m-nearest)*100,name=midiName(nearest);
+ $("note").textContent=name;$("cents").textContent=(cents>0?"+":"")+cents.toFixed(1)+" cents";
+ $("freq").textContent=f.toFixed(1);$("target").textContent=standard.toFixed(1);
+ let color=Math.abs(cents)<=10?"#168653":Math.abs(cents)<=25?"#c17a13":"#c43c3c";
+ $("cents").style.color=color;$("status").textContent=Math.abs(cents)<=10?"接近标准音":cents>0?"偏高":"偏低";$("status").style.color=color;
+ $("needle").style.left=(50+Math.max(-45,Math.min(45,cents))/90*50)+"%";$("needle").style.background=color;
+ if(name!==lastNote){points=[];lastNote=name}
+ points.push(cents);if(points.length>100)points.shift();draw();
+ deviations.push(Math.abs(cents));$("samples").textContent=deviations.length;
+ $("average").textContent=(deviations.reduce((a,b)=>a+b,0)/deviations.length).toFixed(1);
+ const now=Date.now();if(now-lastLogAt>900){lastLogAt=now;const line=document.createElement("div");line.textContent=new Date().toLocaleTimeString()+"  "+name+"  "+(cents>0?"+":"")+cents.toFixed(1)+" cents";$("log").prepend(line);while($("log").children.length>12)$("log").lastChild.remove()}
+}
+function loop(){
+ if(!running)return;
+ analyser.getFloatTimeDomainData(buf);
+ // Reject very quiet frames to reduce false detections.
+ let rms=0;for(let i=0;i<buf.length;i++)rms+=buf[i]*buf[i];rms=Math.sqrt(rms/buf.length);
+ if(rms>0.008){const f=yin(buf,audioCtx.sampleRate);if(f)update(f);else $("status").textContent="正在聆听，请持续拉一个音"}
+ raf=requestAnimationFrame(loop);
+}
+$("start").onclick=async()=>{
+ try{
+  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+  await audioCtx.resume();analyser=audioCtx.createAnalyser();analyser.fftSize=8192;analyser.smoothingTimeConstant=0;
+  const src=audioCtx.createMediaStreamSource(stream);src.connect(analyser);buf=new Float32Array(analyser.fftSize);
+  running=true;deviations=[];points=[];lastNote="";$("log").textContent="检测已开始";$("samples").textContent="0";$("average").textContent="—";
+  $("start").disabled=true;$("stop").disabled=false;$("status").textContent="正在聆听小提琴…";loop();
+ }catch(e){$("status").textContent="无法启用麦克风："+(e.name==="NotAllowedError"?"请允许浏览器使用麦克风":e.message);$("status").style.color="#c43c3c"}
+};
+$("stop").onclick=()=>{
+ running=false;if(raf)cancelAnimationFrame(raf);
+ if(stream)stream.getTracks().forEach(t=>t.stop());if(audioCtx)audioCtx.close();
+ stream=null;audioCtx=null;$("start").disabled=false;$("stop").disabled=true;
+ $("status").textContent="本次检测已结束";
+};
+if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){$("status").textContent="当前环境不支持麦克风，请使用 HTTPS 的 Chrome 页面"}
+</script>
+</body>
+</html>
